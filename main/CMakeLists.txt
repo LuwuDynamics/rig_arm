@@ -116,7 +116,12 @@ macro(rig_board dir name bin_name)
     set(WAKENET_MODEL "wn9_xiaolutongxue")
     set(WAKENET_SRC "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/wakenet/${WAKENET_MODEL}")
     set(BUILD_CUSTOM_ASSETS TRUE)
-    file(GLOB BOARD_OGG_FILES "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.ogg")
+    set(BOARD_OGG_PATTERN "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/*.ogg")
+    if(CMAKE_SCRIPT_MODE_FILE)
+        file(GLOB BOARD_OGG_FILES "${BOARD_OGG_PATTERN}")
+    else()
+        file(GLOB BOARD_OGG_FILES CONFIGURE_DEPENDS "${BOARD_OGG_PATTERN}")
+    endif()
     list(APPEND BOARD_EMBED_FILES ${BOARD_OGG_FILES})
 endmacro()
 
@@ -201,39 +206,38 @@ set(LANG_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/assets/lang_config.h")
 set(LANG_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/lang_sounds")
 file(MAKE_DIRECTORY ${LANG_BUILD_DIR})
 
-# For each language, copy OGGs to build dir with language prefix
-# e.g., locales/zh-CN/welcome.ogg -> build/lang_sounds/zh_CN_welcome.ogg
-# This ensures unique ESP-IDF embed symbols per language.
-
+# Use board-specific recordings for the same localized sound names when present.
+# Keep the language prefix used by the firmware's embedded audio symbols.
+set(BOARD_LANG_SOUND_DIR "${CMAKE_CURRENT_SOURCE_DIR}/boards/${BOARD_DIR}/locales")
 set(ALL_LANG_SOUNDS "")
 
-file(GLOB ZH_CN_OGGS ${CMAKE_CURRENT_SOURCE_DIR}/assets/locales/zh-CN/*.ogg)
-foreach(OGG ${ZH_CN_OGGS})
-    get_filename_component(FNAME ${OGG} NAME)
-    set(PREFIXED "${LANG_BUILD_DIR}/zh_CN_${FNAME}")
-    add_custom_command(
-        OUTPUT ${PREFIXED}
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${OGG} ${PREFIXED}
-        DEPENDS ${OGG}
-        COMMENT "Copy zh-CN OGG: ${FNAME}"
-    )
-    list(APPEND ALL_LANG_SOUNDS ${PREFIXED})
-endforeach()
+foreach(LOCALE IN ITEMS zh-CN en-US)
+    string(REPLACE "-" "_" LANG_PREFIX "${LOCALE}")
+    file(GLOB LOCALE_OGGS "${CMAKE_CURRENT_SOURCE_DIR}/assets/locales/${LOCALE}/*.ogg")
+    foreach(OGG IN LISTS LOCALE_OGGS)
+        get_filename_component(FNAME "${OGG}" NAME)
+        set(BOARD_OGG "${BOARD_LANG_SOUND_DIR}/${LOCALE}/${FNAME}")
+        if(EXISTS "${BOARD_OGG}")
+            set(OGG "${BOARD_OGG}")
+        endif()
 
-file(GLOB EN_US_OGGS ${CMAKE_CURRENT_SOURCE_DIR}/assets/locales/en-US/*.ogg)
-foreach(OGG ${EN_US_OGGS})
-    get_filename_component(FNAME ${OGG} NAME)
-    set(PREFIXED "${LANG_BUILD_DIR}/en_US_${FNAME}")
-    add_custom_command(
-        OUTPUT ${PREFIXED}
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${OGG} ${PREFIXED}
-        DEPENDS ${OGG}
-        COMMENT "Copy en-US OGG: ${FNAME}"
-    )
-    list(APPEND ALL_LANG_SOUNDS ${PREFIXED})
+        set(PREFIXED "${LANG_BUILD_DIR}/${LANG_PREFIX}_${FNAME}")
+        add_custom_command(
+            OUTPUT "${PREFIXED}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OGG}" "${PREFIXED}"
+            DEPENDS "${OGG}"
+            COMMENT "Copy ${LOCALE} OGG: ${FNAME}"
+            VERBATIM
+        )
+        list(APPEND ALL_LANG_SOUNDS "${PREFIXED}")
+    endforeach()
 endforeach()
 
 file(GLOB COMMON_SOUNDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/common/*.ogg)
+if(CONFIG_BOARD_TYPE_ARM)
+    list(REMOVE_ITEM COMMON_SOUNDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/common/over.ogg")
+    list(APPEND COMMON_SOUNDS "${CMAKE_CURRENT_SOURCE_DIR}/boards/arm/common/over.ogg")
+endif()
 
 # If target chip is ESP32, exclude specific files to avoid build errors
 if(CONFIG_IDF_TARGET_ESP32)

@@ -28,7 +28,7 @@ uint16_t motor_speed = 350;
 uint8_t Action_ID = 0;
 uint8_t actionLoop_FLAG = 0;
 
-int calibrate_mode = 0;
+std::atomic<int> calibrate_mode{0};
 int init_flag = 0;
 float vx = 0.0;
 float vyaw = 0.0;
@@ -207,11 +207,12 @@ void MoveServosToMidSmoothly(uint32_t duration_ms){
              motor[0].FbPos, motor[1].FbPos, motor[2].FbPos, motor[3].FbPos, motor[4].FbPos);
 }
 
-// 进入标定模式时的引导：屏幕滚动文字 + 语音（中英双语，跟随当前语言）
+// 显示标定动画并播放当前语言的引导语。
 void AnnounceCalibrationGuide(Display* display)
 {
-    // 只播语音，不在屏幕上显示文字（按需求：屏幕上不要出现提示音文字）
-    (void)display;
+    if (display) {
+        display->SetEmotion("calibration");
+    }
     Application::GetInstance().PlaySound(Lang::Sounds::OGG_CALIBRATION_GUIDE());
 }
 
@@ -263,10 +264,8 @@ void detect_triple_click() {
                         // 进入标定模式：舵机缓慢归中并禁用
                         ESP_LOGI("ROBOT", "Triple click: Enter calibration mode");
                         calibrate_mode = 1;
-                        // 不切换表情：切 EAF 时背景纯黑会闪黑屏，保持当前表情
                         MoveServosToMidSmoothly(CALIB_MID_DEFAULT_MS);
                         EnableAllMotor(0);
-                        // 引导：只播语音（摆直立姿势、摸传感器完成标定）
                         AnnounceCalibrationGuide(display);
                     } else {
                         // 退出标定模式：保存零点并启用舵机
@@ -274,7 +273,9 @@ void detect_triple_click() {
                         WriteZeroPos();
                         calibrate_mode = 0;
                         EnableAllMotor(1);
-                        // 不主动切表情，避免再次黑屏
+                        if (display) {
+                            display->SetEmotion("neutral");
+                        }
                     }
                     click_count = 0;
                     first_click_time = 0;

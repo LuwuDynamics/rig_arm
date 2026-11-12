@@ -16,6 +16,8 @@
 
 #include "display/emote_display.h"
 
+#include <algorithm>
+#include <atomic>
 #include <wifi_manager.h>
 #include <esp_log.h>
 #include <cJSON.h>
@@ -42,6 +44,8 @@ static constexpr int kLongPressResetMs = 3000;
 static constexpr int kLongPressShowEmotionMs = 1000;  // 长按1秒后显示表情
 
 // 触摸传感器长按重置阈值：按住 10 秒 → 进入标定模式（进度圈每秒 1 段，共 10 段）
+static constexpr bool kTouchButtonActiveHigh = false;
+static constexpr int kTouchResetWarningMs = 2000;
 static constexpr int kTouchLongPressResetMs = 10000;      // 长按满 10 秒触发重置
 static constexpr int kTouchProgressSegments = 10;         // 进度圈段数（= 秒数）
 
@@ -64,9 +68,14 @@ private:
     int64_t button_press_start_time_ = 0;  // boot按键按下时间戳
     esp_timer_handle_t long_press_timer_ = nullptr;  // boot按键长按检测定时器
     bool nvs_reset_emotion_shown_ = false;  // boot按键是否已显示 nvs_reset 表情
-    int64_t touch_press_start_time_ = 0;  // 触摸按下时间戳
-    volatile bool touch_held_ = false;    // 触摸是否仍被按住
-    TaskHandle_t touch_progress_task_ = nullptr;  // 长按进度圈任务
+    enum class TouchAction { Ignore, Normal, ConfirmCalibration };
+    TouchAction touch_action_ = TouchAction::Ignore;
+    DeviceState touch_chat_state_ = kDeviceStateUnknown;
+    bool touch_ignore_until_release_ = false;
+    std::atomic<uint32_t> touch_press_id_{0};
+    std::atomic<bool> touch_reset_pending_{false};
+    std::atomic<bool> touch_nod_running_{false};
+    TaskHandle_t touch_progress_task_ = nullptr;
 
     // 开机舵机自检结果：bit0~bit4 对应 ID 1~5
     bool servo_check_ok_ = true;       // 5 路齐全且无重复
@@ -233,48 +242,30 @@ private:
         }
     }
 
-    // 长按期间每秒点亮一段；点满 10 段即执行「清 NVS + 清标定 + 重启」→ 进入标定模式
-    // 提前松手则隐藏进度圈、什么都不做
-    void TouchProgressTask() {
-        int last_step = -1;
-        bool triggered = false;
+    static bool CanResetFromTouch() {
+        return calibrate_mode == 0 &&
+               Application::GetInstance().GetDeviceState() != kDeviceStateUpgrading;
+    }
 
-        while (touch_held_) {
-            int64_t elapsed_ms = (esp_timer_get_time() / 1000) - touch_press_start_time_;
-            // 按住 0.5 秒后才出现进度圈（0/10，中央显示 10），避免单击闪一下；
-            // 之后每秒点亮一段，第 10 段在第 10 秒出现
-            int step;
-            if (elapsed_ms < 500) {
-                step = -1;
-            } else {
-                step = (int)(elapsed_ms / 1000);
-                if (step > kTouchProgressSegments) {
-                    step = kTouchProgressSegments;
-                }
-            }
-            if (step != last_step) {
-                if (step >= 0) {
-                    ShowTouchProgress(step, kTouchProgressSegments);
-                }
-                last_step = step;
-            }
-            if (step >= kTouchProgressSegments) {
-                triggered = true;
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(50));
+    bool IsTouchHeld(uint32_t press_id) const {
+        return touch_press_id_ == press_id && !touch_reset_pending_ &&
+               gpio_get_level(TOUCH_BUTTON_GPIO) == kTouchButtonActiveHigh &&
+               CanResetFromTouch();
+    }
+
+    void ResetFromTouch() {
+        touch_reset_pending_ = true;
+        ESP_LOGW(TAG, "Touch long press %d ms reached, entering calibration mode", kTouchLongPressResetMs);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        ShowTouchProgress(0, 0);
+        if (!CanResetFromTouch()) {
+            touch_reset_pending_ = false;
+            return;
         }
 
-        if (triggered) {
-            ESP_LOGW(TAG, "Touch long press %d ms reached, entering calibration mode",
-                     kTouchLongPressResetMs);
-            ShowTouchProgress(kTouchProgressSegments, kTouchProgressSegments);
-            vTaskDelay(pdMS_TO_TICKS(200));   // 让最后一格停留一下再消失
-            ShowTouchProgress(0, 0);          // 隐藏进度圈
-
-            auto& app = Application::GetInstance();
-            app.PlaySound(Lang::Sounds::OGG_SUCCESS());
-            vTaskDelay(pdMS_TO_TICKS(500));
+        Application::GetInstance().PlaySound(Lang::Sounds::OGG_SUCCESS());
+        vTaskDelay(pdMS_TO_TICKS(500));
+        if (CanResetFromTouch()) {
             // 清除 WiFi 配置
             nvs_flash_erase();
             nvs_flash_init();
@@ -282,16 +273,66 @@ private:
             esp_flash_erase_region(NULL, FLASH_ZERO_POS_ADDR, 4096);
             vTaskDelay(pdMS_TO_TICKS(1000));
             esp_restart();
-        } else {
-            if (last_step >= 0) {
-                ShowTouchProgress(0, 0);      // 松手取消，隐藏进度圈
-                if (display_) {
-                    display_->SetEmotion("neutral");
+        }
+        touch_reset_pending_ = false;
+    }
+
+    void TouchProgressTask(uint32_t press_id) {
+        const int64_t start_ms = esp_timer_get_time() / 1000;
+        int last_step = -1;
+        bool warning_queued = false;
+
+        while (touch_press_id_ == press_id && CanResetFromTouch()) {
+            const int64_t elapsed_ms = esp_timer_get_time() / 1000 - start_ms;
+            if (elapsed_ms >= 500) {
+                const int step = std::min(static_cast<int>(elapsed_ms / 1000), kTouchProgressSegments);
+                if (step != last_step) {
+                    ShowTouchProgress(step, kTouchProgressSegments);
+                    last_step = step;
                 }
             }
+            if (elapsed_ms >= kTouchLongPressResetMs) {
+                if (IsTouchHeld(press_id)) {
+                    ResetFromTouch();
+                    return;
+                }
+                break;
+            }
+            if (!warning_queued && elapsed_ms >= kTouchResetWarningMs) {
+                warning_queued = true;
+                Application::GetInstance().Schedule([this, press_id]() {
+                    if (!IsTouchHeld(press_id)) {
+                        return;
+                    }
+                    auto& app = Application::GetInstance();
+                    app.GetAudioService().ResetDecoder();
+                    const auto warning = Lang::GetLanguage() == Lang::Code::en_US
+                        ? Lang::Sounds::OGG_ARM_TOUCH_RESET_EN()
+                        : Lang::Sounds::OGG_ARM_TOUCH_RESET_ZH();
+                    app.PlaySound(warning);
+                });
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
         }
 
-        touch_progress_task_ = nullptr;
+        if (last_step >= 0) {
+            ShowTouchProgress(0, 0);
+        }
+    }
+
+    void StartTouchNod() {
+        if (touch_nod_running_.exchange(true)) {
+            return;
+        }
+        if (xTaskCreate([](void* arg) {
+                auto* board = static_cast<ArmBoard*>(arg);
+                node();
+                board->touch_nod_running_ = false;
+                vTaskDelete(nullptr);
+            }, "touch_nod", 4096, this, 4, nullptr) != pdPASS) {
+            node();
+            touch_nod_running_ = false;
+        }
     }
 
     void InitializeButtons() {
@@ -381,55 +422,87 @@ private:
             app.ToggleChatState();
         });
 
-        // Touch 传感器 —— 按下：记录时间，启动进度圈任务（每秒点亮一段）
+        // 长按跨重启时，先松开触摸，再用新的单击确认标定。
+        touch_ignore_until_release_ = gpio_get_level(TOUCH_BUTTON_GPIO) == kTouchButtonActiveHigh;
+        if (xTaskCreate([](void* arg) {
+                auto* board = static_cast<ArmBoard*>(arg);
+                for (;;) {
+                    uint32_t press_id;
+                    if (xTaskNotifyWait(0, UINT32_MAX, &press_id, portMAX_DELAY) == pdTRUE) {
+                        board->TouchProgressTask(press_id);
+                    }
+                }
+            }, "touch_progress", 6144, this, 4, &touch_progress_task_) != pdPASS) {
+            ESP_LOGE(TAG, "Cannot create touch progress task");
+        }
+
         touch_button_.OnPressDown([this]() {
-            if (calibrate_mode == 1) {
+            touch_action_ = TouchAction::Ignore;
+            if (touch_ignore_until_release_ || touch_reset_pending_) {
                 return;
             }
-            touch_press_start_time_ = esp_timer_get_time() / 1000;
-            touch_held_ = true;
-            if (touch_progress_task_ == nullptr) {
-                xTaskCreate([](void* arg) {
-                    static_cast<ArmBoard*>(arg)->TouchProgressTask();
-                    vTaskDelete(NULL);
-                }, "touch_progress", 6144, this, 4, &touch_progress_task_);
+            if (calibrate_mode == 1) {
+                touch_action_ = TouchAction::ConfirmCalibration;
+                return;
+            }
+            if (!CanResetFromTouch()) {
+                return;
+            }
+            touch_action_ = TouchAction::Normal;
+            touch_chat_state_ = Application::GetInstance().GetChatTouchState();
+            if (touch_progress_task_) {
+                xTaskNotify(touch_progress_task_, ++touch_press_id_, eSetValueWithOverwrite);
             }
         });
 
-        // Touch 传感器 —— 松开：交给进度任务收尾（未满 10 秒就隐藏进度圈、不重置）
         touch_button_.OnPressUp([this]() {
-            touch_held_ = false;
+            touch_ignore_until_release_ = false;
+            ++touch_press_id_;
         });
 
-        // Touch 传感器 —— 单击：启动音效 + 卖萌表情 + 头部小范围动（示教仅语音触发）
+        // 待机轻触时，点头和开启聆听并行，聆听动画由应用状态驱动。
         touch_button_.OnClick([this]() {
-            if (calibrate_mode == 1) {
-                ESP_LOGI(TAG, "Touch click: exit calibration mode");
-                Calibrate(0);
-            } else {
-                ESP_LOGI(TAG, "Touch click: startup sound + silly + node");
-                Application::GetInstance().PlaySound(ARM_STARTUP_SOUND);
-
-                // 记住点头前的表情，点头（约 2 秒，阻塞）结束后恢复
-                std::string prev_emotion = display_ ? display_->GetEmotion() : std::string("neutral");
-                if (display_) {
-                    display_->SetEmotion("silly");
+            if (touch_action_ == TouchAction::ConfirmCalibration) {
+                if (calibrate_mode == 1) {
+                    ESP_LOGI(TAG, "Touch click: exit calibration mode");
+                    Calibrate(0);
                 }
-
-                node();
-
-                // 只有在点头期间没有别人改表情（仍是 silly）时才恢复，避免覆盖对话中的表情
-                if (display_ && display_->GetEmotion() == "silly") {
-                    const char* restore = prev_emotion.empty() ? "neutral" : prev_emotion.c_str();
-                    ESP_LOGI(TAG, "Touch click: restore emotion to %s", restore);
-                    display_->SetEmotion(restore);
+                return;
+            }
+            if (touch_action_ != TouchAction::Normal || touch_reset_pending_ || !CanResetFromTouch()) {
+                return;
+            }
+            auto& app = Application::GetInstance();
+            const auto state = touch_chat_state_;
+            if (state == kDeviceStateIdle || state == kDeviceStateListening || state == kDeviceStateSpeaking) {
+                app.HandleChatTouch(state);
+                if (state == kDeviceStateIdle) {
+                    StartTouchNod();
                 }
+                return;
+            }
+            if (touch_nod_running_) {
+                return;
+            }
+
+            ESP_LOGI(TAG, "Touch click: startup sound + silly + node");
+            app.PlaySound(ARM_STARTUP_SOUND);
+            std::string prev_emotion = display_ ? display_->GetEmotion() : std::string("neutral");
+            if (display_) {
+                display_->SetEmotion("silly");
+            }
+            node();
+            if (display_ && display_->GetEmotion() == "silly") {
+                const char* restore = prev_emotion.empty() ? "neutral" : prev_emotion.c_str();
+                ESP_LOGI(TAG, "Touch click: restore emotion to %s", restore);
+                display_->SetEmotion(restore);
             }
         });
 
         // Touch 传感器 —— 双击：快速摇头（pitch/roll bias 正弦摆动 1s）
         touch_button_.OnMultipleClick([this]() {
-            if (calibrate_mode == 1 || teach_state != TEACH_IDLE) {
+            if (touch_action_ != TouchAction::Normal || touch_reset_pending_ || touch_nod_running_ ||
+                !CanResetFromTouch() || teach_state != TEACH_IDLE) {
                 return;
             }
             ESP_LOGI(TAG, "Touch double-click: wiggle");
@@ -444,17 +517,15 @@ private:
             // 缓慢走到中位（从当前位置插值，约 3 秒），避免 5 个舵机同时猛甩
             MoveServosToMidSmoothly(3000);
             EnableAllMotor(0);
-            // 注意：这里不再切换 "calibration" 表情——切换 EAF 时动画会先被清空，
-            // 而 emote 背景色是纯黑（CONFIG_EMOTE_DEF_BG_COLOR=0x000000），会闪一下黑屏。
-            // 保持当前表情不变，过渡更自然。
-            // 引导：只播语音（摆直立姿势、摸传感器完成标定）
             AnnounceCalibrationGuide(display_);
         }
         if(mode==0 && calibrate_mode==1){
             WriteZeroPos();
             EnableAllMotor(1);
             calibrate_mode = 0;
-            // 退出时同样不动表情，避免再次黑屏
+            if (display_) {
+                display_->SetEmotion("neutral");
+            }
         }
     }
 
@@ -990,7 +1061,7 @@ private:
     }
 
 public:
-    ArmBoard() : boot_button_(BOOT_BUTTON_GPIO), touch_button_(TOUCH_BUTTON_GPIO) {
+    ArmBoard() : boot_button_(BOOT_BUTTON_GPIO), touch_button_(TOUCH_BUTTON_GPIO, kTouchButtonActiveHigh) {
         InitializeSpi();
         InitializeLcdDisplay();
         InitializeButtons();
@@ -1142,8 +1213,6 @@ public:
         
         ESP_LOGW(TAG, "Device needs calibration, entering calibration mode");
         
-        // 不切换表情（切 EAF 时背景是纯黑，会闪黑屏），保持开机默认表情
-        // 播放进入标定语音：只保留新增的引导语（原来的 calibration_enter 已去掉）
         AnnounceCalibrationGuide(display);
         
         // 阻塞等待标定完成（用户三击按键退出标定模式）
@@ -1162,7 +1231,6 @@ public:
         // 播放退出标定语音
         audio.PlaySound(Lang::Sounds::OGG_CALIBRATION_EXIT());
 
-        // 不主动切表情（标定期间表情没变过，这里再切一次只会多闪一下黑屏）
         vTaskDelay(pdMS_TO_TICKS(1000));  // 等待语音播放
     }
 

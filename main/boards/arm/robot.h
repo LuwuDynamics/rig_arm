@@ -1,5 +1,6 @@
 #ifndef __ROBOT_H
 #define __ROBOT_H
+#include <atomic>
 #include "motor.h"
 #include "ik.h"
 
@@ -50,7 +51,7 @@ extern float arm_w;
 extern float vx;
 extern float vyaw;
 extern uint16_t motor_speed;
-extern int calibrate_mode;
+extern std::atomic<int> calibrate_mode;
 extern uint8_t Action_ID;
 extern uint8_t ACTION_DONE;
 extern uint8_t actionLoop_FLAG;

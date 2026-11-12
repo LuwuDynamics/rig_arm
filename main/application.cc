@@ -599,6 +599,9 @@ void Application::InitializeProtocol() {
             auto state = cJSON_GetObjectItem(root, "state");
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
+                    if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
+                        return;
+                    }
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
@@ -612,6 +615,7 @@ void Application::InitializeProtocol() {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
+                            finishing_tts_playback_ = listening_mode_ == kListeningModeAutoStop;
                             SetDeviceState(kDeviceStateListening);
                         }
                     }
@@ -718,6 +722,55 @@ void Application::DismissAlert() {
 
 void Application::ToggleChatState() {
     xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CHAT);
+}
+
+DeviceState Application::GetChatTouchState() const {
+    const auto state = GetDeviceState();
+    if (state == kDeviceStateListening && finishing_tts_playback_) {
+        return kDeviceStateSpeaking;
+    }
+    return state;
+}
+
+void Application::HandleChatTouch(DeviceState touch_state) {
+    // Release the playback wait if the server finished TTS while the button was down.
+    if (touch_state == kDeviceStateSpeaking && GetDeviceState() == kDeviceStateListening &&
+        finishing_tts_playback_) {
+        audio_service_.ResetDecoder();
+    }
+
+    Schedule([this, touch_state]() {
+        const auto state = GetDeviceState();
+        if (touch_state == kDeviceStateIdle) {
+            if (state == kDeviceStateIdle) {
+                HandleToggleChatEvent();
+            }
+            return;
+        }
+
+        const bool stop_requested = touch_state == kDeviceStateListening &&
+            (state == kDeviceStateListening || state == kDeviceStateSpeaking);
+        const bool interrupt_requested = touch_state == kDeviceStateSpeaking && state == kDeviceStateSpeaking;
+        if (!protocol_ || (!stop_requested && !interrupt_requested)) {
+            return;
+        }
+
+        audio_service_.EnableVoiceProcessing(false);
+        while (audio_service_.PopPacketFromSendQueue()) {
+        }
+        if (stop_requested) {
+            SetDeviceState(kDeviceStateIdle);
+        } else {
+            SetListeningMode(GetDefaultListeningMode());
+        }
+        audio_service_.ResetDecoder();
+        if (state == kDeviceStateSpeaking) {
+            AbortSpeaking(kAbortReasonNone);
+        }
+        if (stop_requested) {
+            protocol_->CloseAudioChannel();
+        }
+    });
 }
 
 void Application::StartListening() {
@@ -904,6 +957,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
+    if (new_state != kDeviceStateListening) {
+        finishing_tts_playback_ = false;
+    }
     clock_ticks_ = 0;
     // 任何状态切换都算一次对话活动（进入聆听/说话/连接等）
     MarkConversationActivity();
@@ -942,6 +998,7 @@ void Application::HandleStateChangedEvent() {
                 protocol_->SendStartListening(listening_mode_);
                 audio_service_.EnableVoiceProcessing(true);
             }
+            finishing_tts_playback_ = false;
 
             // Set emotion AFTER enabling voice processing to avoid EAF loading delay
             display->SetEmotion("listen");
