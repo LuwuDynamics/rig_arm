@@ -6,6 +6,8 @@ ESP32-S3 · Voice AI · Robot Motion · EAF Animation · TARS Console · MCP Too
 
 📖 [中文文档](README_CN.md)
 
+🔌 [Official Web Firmware Flasher](https://tools.xgorobot.com/) — install or update RIG-Arm firmware from your browser.
+
 ---
 
 ## Table of Contents
@@ -78,6 +80,14 @@ The robots share voice interaction, networking, sensor drivers, and MCP tools, w
 ---
 
 ## 🚀 Quick Start
+
+### Flash Official Firmware in Your Browser
+
+Use the [Luwu firmware flashing website](https://tools.xgorobot.com/) to install official firmware without setting up a build environment:
+
+1. Open the website in Chrome or Edge on your computer.
+2. Connect your powered-on RIG-Arm to the computer with a USB data cable.
+3. Select **RIG series → RIG-Arm**, choose the firmware, and follow the on-screen instructions to connect the serial port and flash.
 
 ### Prerequisites
 

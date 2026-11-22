@@ -6,6 +6,8 @@ ESP32-S3 · 语音 AI · 机器人运动 · EAF 动画 · TARS 终端 · MCP 工
 
 📖 [English](README.md)
 
+🔌 [官方固件在线烧录网站](https://tools.xgorobot.com/) — 通过浏览器安装或更新 RIG-Arm 固件。
+
 ---
 
 ## 目录
@@ -78,6 +80,14 @@ RIG-Omni 是基于 ESP32-S3 的开源机器人固件，同一代码库支持四�
 ---
 
 ## 🚀 快速开始
+
+### 在线烧录官方固件
+
+访问 [陆吾固件烧录网站](https://tools.xgorobot.com/)，即可安装官方固件，无需配置编译环境：
+
+1. 在电脑上使用 Chrome 或 Edge 打开网站。
+2. 使用 USB 数据线连接 RIG-Arm 与电脑，并确保设备已开机。
+3. 选择 **RIG 系列 → RIG-Arm** 和所需固件，按页面提示连接串口并完成烧录。
 
 ### 环境要求
 
