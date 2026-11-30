@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <wifi_manager.h>
 #include <esp_log.h>
 #include <cJSON.h>
@@ -62,7 +63,7 @@ private:
     Button boot_button_;
     Button touch_button_;
     emote::EmoteDisplay* display_ = nullptr;  // AAF动画显示
-    Esp32Camera* camera_ = nullptr;  // 初始化为nullptr
+    std::unique_ptr<Esp32Camera> camera_;
     TaskHandle_t robot_task_handle_ = nullptr;
     TaskHandle_t motor_rx_task_handle_ = nullptr;
     int64_t button_press_start_time_ = 0;  // boot按键按下时间戳
@@ -196,30 +197,32 @@ private:
             .sccb_i2c_port = 1,  // 摄像头用GPIO 4/5，IMU用GPIO 48/14，必须用不同端口
         };
 
-        // 先检查摄像头是否可用
-        sensor_t* sensor = esp_camera_sensor_get();
-        if (sensor != nullptr) {
-            // 传感器已存在，不需要重复初始化
+        if (esp_camera_sensor_get() != nullptr) {
             ESP_LOGW(TAG, "Camera sensor already initialized");
-            camera_ = nullptr;
             return;
         }
 
-        camera_ = new Esp32Camera(camera_config);
-        
-        // 检查摄像头传感器是否成功初始化
-        sensor = esp_camera_sensor_get();
-        if (sensor != nullptr) {
-            ESP_LOGI(TAG, "Camera initialized successfully, sensor PID: 0x%x", sensor->id.PID);
-            // 摄像头 180° 旋转
-            sensor->set_hmirror(sensor, 1);
-            sensor->set_vflip(sensor, 1);
-        } else {
-            ESP_LOGW(TAG, "Camera initialization failed, camera tools will not be available");
-            // 注意: 这里不删除 camera_ 以避免多态类型析构警告
-            // 内存泄漏量很小（对象本身很小），且只会发生一次
-            camera_ = nullptr;
+        constexpr int kMaxAttempts = 3;
+        constexpr int kRetryDelayMs = 300;
+        for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+            auto camera = std::make_unique<Esp32Camera>(camera_config);
+            if (auto* sensor = esp_camera_sensor_get()) {
+                sensor->set_hmirror(sensor, 1);
+                sensor->set_vflip(sensor, 1);
+                camera_ = std::move(camera);
+                if (attempt > 1) {
+                    ESP_LOGW(TAG, "Camera recovered on attempt %d, sensor PID: 0x%x", attempt, sensor->id.PID);
+                } else {
+                    ESP_LOGI(TAG, "Camera initialized successfully, sensor PID: 0x%x", sensor->id.PID);
+                }
+                return;
+            }
+            if (attempt < kMaxAttempts) {
+                ESP_LOGW(TAG, "Camera init attempt %d/%d failed, retrying in %d ms", attempt, kMaxAttempts, kRetryDelayMs);
+                vTaskDelay(pdMS_TO_TICKS(kRetryDelayMs));
+            }
         }
+        ESP_LOGW(TAG, "Camera initialization failed after %d attempts, camera tools will not be available", kMaxAttempts);
     }
 
     void SetAngle(float a1, float a2, float a3, float a4, float a5, int t) {
@@ -1138,7 +1141,7 @@ public:
     }
 
     virtual Camera* GetCamera() override {
-        return camera_;
+        return camera_.get();
     }
 
     virtual std::string GetDeviceStatusJson() override {
