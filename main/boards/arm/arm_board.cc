@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <wifi_manager.h>
 #include <esp_log.h>
@@ -167,7 +169,9 @@ private:
         ESP_LOGI(TAG, "Using EmoteDisplay for AAF animations");
     }
 
-    void InitializeCamera() {
+    using CameraClock = std::chrono::steady_clock;
+
+    static std::unique_ptr<Esp32Camera> ProbeCamera(CameraClock::time_point deadline) {
         camera_config_t camera_config = {
             .pin_pwdn = CAMERA_PIN_PWDN,
             .pin_reset = CAMERA_PIN_RESET,
@@ -197,25 +201,28 @@ private:
             .sccb_i2c_port = 1,  // 摄像头用GPIO 4/5，IMU用GPIO 48/14，必须用不同端口
         };
 
-        if (esp_camera_sensor_get() != nullptr) {
-            ESP_LOGW(TAG, "Camera sensor already initialized");
-            return;
-        }
-
         constexpr int kMaxAttempts = 3;
         constexpr int kRetryDelayMs = 300;
         for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+            if (CameraClock::now() >= deadline) {
+                return nullptr;
+            }
             auto camera = std::make_unique<Esp32Camera>(camera_config);
+            if (CameraClock::now() >= deadline) {
+                return nullptr;
+            }
             if (auto* sensor = esp_camera_sensor_get()) {
                 sensor->set_hmirror(sensor, 1);
                 sensor->set_vflip(sensor, 1);
-                camera_ = std::move(camera);
+                if (CameraClock::now() >= deadline) {
+                    return nullptr;
+                }
                 if (attempt > 1) {
                     ESP_LOGW(TAG, "Camera recovered on attempt %d, sensor PID: 0x%x", attempt, sensor->id.PID);
                 } else {
                     ESP_LOGI(TAG, "Camera initialized successfully, sensor PID: 0x%x", sensor->id.PID);
                 }
-                return;
+                return camera;
             }
             if (attempt < kMaxAttempts) {
                 ESP_LOGW(TAG, "Camera init attempt %d/%d failed, retrying in %d ms", attempt, kMaxAttempts, kRetryDelayMs);
@@ -223,6 +230,39 @@ private:
             }
         }
         ESP_LOGW(TAG, "Camera initialization failed after %d attempts, camera tools will not be available", kMaxAttempts);
+        return nullptr;
+    }
+
+    void InitializeCamera() {
+        if (esp_camera_sensor_get() != nullptr) {
+            ESP_LOGW(TAG, "Camera sensor already initialized");
+            return;
+        }
+
+        // A single synchronous SCCB probe can outlast the entire startup budget.
+        const auto deadline = CameraClock::now() + std::chrono::seconds(10);
+        using CameraTask = std::packaged_task<std::unique_ptr<Esp32Camera>()>;
+        auto* task = new CameraTask([deadline] { return ProbeCamera(deadline); });
+        auto result = task->get_future();
+        if (xTaskCreate([](void* arg) {
+                auto* task = static_cast<CameraTask*>(arg);
+                (*task)();
+                delete task;
+                vTaskDelete(nullptr);
+            }, "camera_probe", 8192, task, tskIDLE_PRIORITY + 1, nullptr) != pdPASS) {
+            delete task;
+            ESP_LOGW(TAG, "Cannot start camera probe, continuing startup");
+            return;
+        }
+
+        // Only the boot task publishes the camera. A late result is released by the worker.
+        if (result.wait_until(deadline) == std::future_status::ready) {
+            camera_ = result.get();
+            if (camera_ || CameraClock::now() < deadline) {
+                return;
+            }
+        }
+        ESP_LOGW(TAG, "Camera initialization timed out after 10 s, continuing startup");
     }
 
     void SetAngle(float a1, float a2, float a3, float a4, float a5, int t) {
